@@ -23,7 +23,7 @@ On Windows, type `python -I leak_finder.py`. The `-I` tells Python to ignore any
 ## What it looks for
 
 1. One project that uses far more than its share of your prompts.
-2. One prompt that started 10 or more helper agents, or helpers taking 40% or more.
+2. One prompt that started 10 or more subagents (the small agents Claude starts to help), or subagents taking 40% or more.
 3. Long chats that send a big old history again with every message.
 4. Opus, Fable or Mythos doing whole runs of small look-ups.
 5. The same big output, like a file, loaded 3 or more times.

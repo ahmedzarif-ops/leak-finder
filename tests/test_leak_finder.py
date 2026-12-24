@@ -124,7 +124,7 @@ class LeakShapes(Base):
             run.say(20000, 200, "Grep", {"pattern": "SECRET %d" % i})
             run.say(3000, 200, "Bash", {"command": "cd /x && ls -la 2>/dev/null | head -5"})
             run.say(500, 300)
-        self.assertIn("6 whole runs (6 of them helpers)", self.shapes()["big_model_small_jobs"]["how"])
+        self.assertIn("6 whole runs (6 of them subagents)", self.shapes()["big_model_small_jobs"]["how"])
 
     def test_same_output_again(self):
         healthy(self.logs)

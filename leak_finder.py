@@ -666,7 +666,7 @@ def analyse(files, cut, share):
     tables = {
         "by_project": [dict(p, name=names[p["name"]]) for p in projects],
         "by_model": table(lambda m: model_label(m["model"])),
-        "main_or_helpers": table(lambda m: "Helper agents" if m["helper"] else "Main chat"),
+        "main_or_helpers": table(lambda m: "Subagents" if m["helper"] else "Main chat"),
         "by_day": sorted(table(lambda m: datetime.fromtimestamp(m["when"]).strftime("%Y-%m-%d")),
                          key=lambda d: d["name"]),
     }
@@ -710,13 +710,13 @@ def analyse(files, cut, share):
     fanned, helped = sum(map(sum, big_jobs)), sum(map(weigh, runs.values()))
     if big_jobs:
         leak("many_helpers", fanned,
-             "came from %s that started %d or more helpers" % (plural(len(big_jobs), "job"), MANY_HELPERS),
-             "We counted the helper logs started after each prompt. The biggest job started %d." % max(map(len, big_jobs)),
-             'Add a limit to your prompt, like "use at most 3 helpers".')
+             "came from %s that started %d or more subagents" % (plural(len(big_jobs), "job"), MANY_HELPERS),
+             "We counted the subagent logs started after each prompt. The biggest job started %d." % max(map(len, big_jobs)),
+             'Add a limit to your prompt, like "use at most 3 subagents".')
     if fanned < helped * 0.7 or not any(l["shape"] == "many_helpers" for l in leaks):
-        leak("helper_agents", helped, "came from helper agents",
-             "Helpers keep their own logs. We added up %s." % plural(len(runs), "helper run"),
-             "Ask for helpers only on big jobs, and give them a smaller model.", HELPER_SHARE)
+        leak("helper_agents", helped, "came from subagents",
+             "Subagents keep their own logs. We added up %s." % plural(len(runs), "subagent run"),
+             "Ask for subagents only on big jobs, and give them a smaller model.", HELPER_SHARE)
 
     # 3. Old history sent again and again.
     long_turns = [m for m in kept if not m["helper"] and m["old"] > 0]
@@ -737,10 +737,10 @@ def analyse(files, cut, share):
         used = collections.Counter(model_label(m["model"]) for items in small for m in items).most_common(1)[0][0]
         helpers = sum(items[0]["helper"] for items in small)
         leak("big_model_small_jobs", sum(map(weigh, small)), "came from big models doing small look-ups",
-             "%s (%s of them helpers), mostly on %s, only searched or read files and wrote a short answer."
+             "%s (%s of them subagents), mostly on %s, only searched or read files and wrote a short answer."
              % (plural(len(small), "whole run"), "{:,}".format(helpers), used),
              'For look-ups, start a new chat and type /model sonnet there. '
-             'For helpers, put "model: haiku" in the helper\'s file.')
+             'For subagents, put "model: haiku" in the subagent\'s file.')
 
     # 5. The same big output loaded again and again.
     again = {k: v for k, v in loads.items() if len(v) >= SAME_READS}
@@ -852,7 +852,7 @@ def screen(report):
         if len(days) > 8:
             days, title = sorted(days, key=lambda d: -d["share"])[:8], "BUSIEST DAYS"
         left = small_table("BY PROJECT", tables["by_project"], 5) + small_table("BY MODEL", tables["by_model"], 4)
-        right = small_table("MAIN CHAT AGAINST HELPERS", tables["main_or_helpers"], 2) + small_table(title, days, 8)
+        right = small_table("MAIN CHAT AGAINST SUBAGENTS", tables["main_or_helpers"], 2) + small_table(title, days, 8)
         out.extend(side_by_side(left, right))
         out.append("")
     wrapped("Shares are estimated from API prices (%s), not Anthropic's real meter." % PRICES_CHECKED)
