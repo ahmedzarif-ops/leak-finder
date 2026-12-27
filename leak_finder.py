@@ -81,7 +81,7 @@ ALONE_HOURS = 3
 # Limits that keep the tool from hanging.
 TIME_LIMIT = 45                 # seconds of reading
 MAX_FILE = 2 * 1024 ** 3
-MAX_LINE = 64 * 1024 ** 2
+MAX_LINE = 16 * 1024 ** 2       # one line can take 40 times its size in memory
 LONG_LINE = 1024 ** 2    # look at the clock before reading a line this long
 MAX_DIGITS = 1_000
 MAX_TOKENS = 1e7        # no single message can use this many
@@ -473,7 +473,8 @@ def last_date(path, size):
     return max([timestamp(d.decode("ascii", "replace")) or 0 for d in dates], default=0)
 
 
-def find_logs(roots, cut):
+def find_logs(roots, cut, old_until=float("inf")):
+    """The logs to read. Logs with an old file date are looked into only until old_until."""
     files, skipped = [], collections.Counter()
     for root in roots:
         def unreadable(_error):
@@ -495,6 +496,8 @@ def find_logs(roots, cut):
                     skipped["links"] += 1
                 elif not stat.S_ISREG(info.st_mode):
                     skipped["not regular files"] += 1
+                elif info.st_mtime < cut and time.time() > old_until:
+                    skipped["not read in time"] += 1
                 elif info.st_mtime >= cut or last_date(path, info.st_size) >= cut:
                     if info.st_size > MAX_FILE:
                         skipped["too big"] += 1
@@ -518,9 +521,8 @@ def hold_ctrl_c(on):
         signal.pthread_sigmask(signal.SIG_BLOCK if on else signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
-def read_all(files, cut, skipped):
+def read_all(files, cut, skipped, deadline):
     """Read every file, the largest first, on several cores when there is a lot to read."""
-    deadline = time.time() + TIME_LIMIT
     files.sort(key=lambda f: -f["size"])
     live = sys.stderr.isatty()
     if not live:
@@ -566,7 +568,7 @@ def read_all(files, cut, skipped):
 
 
 # A folder path as Claude Code writes it in its own folder names, like -Users-sam-shop or C--Users-sam-shop.
-CODED_HOME = re.compile(r"(?i)(?:[a-z]-)?-(?:[^-]+-){0,2}(?:users|home)-")
+CODED_HOME = re.compile(r"(?i)(?:[a-z]-)?-+(?:[^-]+-){0,7}(?:users|home)-")
 
 
 def name_projects(files):
@@ -596,9 +598,11 @@ def name_projects(files):
     return names, home
 
 
-# The folder that holds the accounts: /Users or /home, first in the path or right after a drive or volume.
+# The folder that holds the accounts: /Users or /home, first in the path or right after a drive or volume,
+# also as /var/home (Fedora) and /System/Volumes/Data/Users (Mac).
 HOMES = re.compile(r"(?i)(?:[a-z]:|[\\/][a-z]|[\\/](?:mnt|cygdrive|media|volumes)[\\/][^\\/]+"
-                   r"|[\\/]{2}[^\\/]+(?:[\\/][^\\/]+)?)?[\\/](?:users|home)(?=[\\/]+[^\\/])")
+                   r"|[\\/]{2}[^\\/]+(?:[\\/][^\\/]+)?)?(?:[\\/]+var|[\\/]+system[\\/]+volumes[\\/]+data)?"
+                   r"[\\/]+(?:users|home)(?=[\\/]+[^\\/])")
 
 
 def show_names(ranked, home, share):
@@ -621,8 +625,8 @@ def show_names(ranked, home, share):
         parts = pieces(path)
         account = len(own) if own and pieces(path.lower())[:len(own)] == own else 0
         homes = HOMES.match(path)
-        if homes and not account:
-            account = len(pieces(homes[0])) + 1
+        if homes:
+            account = max(account, len(pieces(homes[0])) + 1)
         return [clean(p) for p in ["~"] * bool(account) + parts[account:]] or ["(top folder)"]
 
     folders = {path: split(path) for path in ranked}
@@ -939,8 +943,9 @@ def can_analyse(file, cut, share):
 def build(roots, days, share=False, now=None):
     now = now or time.time()
     cut = now - days * 86400
-    files, skipped = find_logs(roots, cut)
-    files = read_all(files, cut, skipped) if files else []
+    start = time.time()
+    files, skipped = find_logs(roots, cut, start + TIME_LIMIT / 3)      # the rest is for reading
+    files = read_all(files, cut, skipped, start + TIME_LIMIT) if files else []
     none_read = not files and any(skipped[k] for k in ("unreadable", "too big", "not read in time"))
     skipped["broken lines"] += sum(f["log"]["broken"] for f in files)
     report = {"days": days}

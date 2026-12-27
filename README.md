@@ -35,7 +35,7 @@ It shows up to 5 leaks. If it finds none, it says so. It leaves out leaks under 
 
 - It only reads. It saves no files, changes none, and never goes online.
 - It never shows your messages, commands or file names. It shows numbers, dates, model names and project folder names, sometimes with the folder above. It hides your computer account name when it is part of a normal home folder path. With `--share` it hides the folder names too.
-- It skips links and Windows junctions inside the log folder, pipes, files it cannot read, and files over 2 GB. It also skips lines that are cut off or over 64 MB, and messages with a damaged date or usage number, or with no date, ID, model name or usage numbers. It tells you how many files, links and lines it skipped.
+- It skips links and Windows junctions inside the log folder, pipes, files it cannot read, and files over 2 GB. It also skips lines that are cut off or over 16 MB, and messages with a damaged date or usage number, or with no date, ID, model name or usage numbers. It tells you how many files, links and lines it skipped.
 - If the log folder itself is a link, it reads the folder the link points to.
 - It stops reading after about 45 seconds. A very long line can add some seconds, because it finishes the line it is on. If some logs were not read by then, it tells you how many.
 

@@ -890,6 +890,66 @@ class Regressions(Base):
         self.assertEqual([f["folder"][1] for f in files], ["-work-new"])
         self.assertEqual(self.report()["messages"], 5)
 
+    def test_account_name_of_another_computer_is_never_shown(self):
+        homes = ["/Users/janedoe", "/home/janedoe", "/var/home/janedoe", "/System/Volumes/Data/Users/janedoe",
+                 "/Volumes/Old Mac/System/Volumes/Data/Users/janedoe", "//home//janedoe"]
+        for home in homes:
+            for own in ("/Users/me", "/home", "/"):
+                for shown in self.names(home, home + "/app", "/x/app", home=own):
+                    self.assertNotIn("janedoe", shown, (home, own))
+        self.assertEqual(self.names("/var/www/home/shop", "/system/users/api"), ["shop", "api"])
+        folders = [lf.coded(home) for home in homes] + ["--wsl-localhost-Ubuntu-home-janedoe"]
+        for i, home in enumerate(homes):
+            chat = self.logs.chat("one%d" % i)
+            chat.cwd = home + "/app" * (i % 2)
+            chat.work(5)
+        for i, name in enumerate(folders):          # logs that do not say their folder
+            chat = self.logs.chat("two%d" % i)
+            chat.cwd = None
+            chat.work(5)
+            os.rename(Path(chat.path).parent, Path(self.logs.projects) / (name + "-shop"))
+        unreadable = self.logs.chat("three")
+        unreadable.work(1)
+        os.chmod(unreadable.path, 0)
+        os.rename(Path(unreadable.path).parent, Path(self.logs.projects) / "-var-home-janedoe")
+        for args in ((), ("--json",), ("--share",), ("--share", "--json")):
+            done = self.run_tool(*args)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("janedoe", (done.stdout + done.stderr).lower(), args)
+        with mock.patch.object(lf, "build", side_effect=OSError("/var/home/janedoe")), mock.patch.object(sys, "argv", ["x"]), \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(lf.run(), 1)
+        self.assertNotIn("janedoe", err.getvalue())
+
+    def test_checking_old_logs_counts_into_the_time_limit(self):
+        self.logs.chat("new").work(25)
+        for i in range(10):
+            chat = self.logs.chat("old", hours_ago=24 * 20)
+            chat.work(1)
+            os.utime(chat.path, (0, 0))
+        real, passed = time.time, [0]
+
+        def slow(_path, _size):
+            passed[0] += lf.TIME_LIMIT / 10
+            return 0
+        with mock.patch.object(lf, "last_date", slow), mock.patch("time.time", lambda: real() + passed[0]):
+            report = self.report()
+        # Old logs get a third of the time: 4 were checked, 6 were not, and the new log was still read.
+        self.assertEqual((report["messages"], report["skipped"]), (25, {"not read in time": 6}))
+        self.assertIn("Skipped: 6 not read in time.", lf.screen(report))
+
+    def test_line_over_16_mb_is_skipped_and_counted(self):
+        chat = self.logs.chat("one")
+        chat.work(3)
+        for size in (15, 17):
+            record = self.answer()
+            record["message"]["content"] = [{"type": "text", "text": "x" * (size * 1024 ** 2)}]
+            self.write(chat, record)
+        chat.work(3)
+        report = self.report()
+        self.assertEqual((report["messages"], report["skipped"]), (7, {"broken lines": 1}))
+        self.assertIn("over 16 MB", (HERE.parent / "README.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
