@@ -98,11 +98,11 @@ NOT_A_PROMPT = ("<task-notification", "<system-reminder", "<local-command", "[Re
 
 def model_key(name):
     """'claude-opus-4-5-20251101' -> ('opus', 4, 5). None when it is not a Claude model."""
-    name = name if isinstance(name, str) else ""
+    name = name.lower() if isinstance(name, str) else ""
     m = re.search(r"(fable|mythos|opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)", name)
     if m:
         return m.group(1), int(m.group(2)), int(m.group(3) or 0)
-    m = re.search(r"claude-(\d)(?:[-.](\d))?-(opus|sonnet|haiku)", name)
+    m = re.search(r"claude-(\d)(?:[-.](\d))?-(fable|mythos|opus|sonnet|haiku)", name)
     return (m.group(3), int(m.group(1)), int(m.group(2) or 0)) if m else None
 
 
@@ -120,9 +120,28 @@ def prices_for(key):
     return PRICES[family[-1] if key > family[-1] else min(k for k in family if k > key)]
 
 
+def is_count(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < MAX_TOKENS
+
+
 def number(value):
-    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < MAX_TOKENS
-    return int(value) if ok else 0
+    return int(value) if is_count(value) else 0
+
+
+def token_counts(usage):
+    """The token numbers of one answer. None when there are none, or when one is damaged."""
+    total = [usage.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                                    "output_tokens")]
+    parts = as_dict(usage.get("cache_creation"))
+    split = [parts.get(k) for k in ("ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens")]
+    given = [v for v in total + split if v is not None]
+    if not given or not all(map(is_count, given)):
+        return None
+    fresh, written, read, out = map(number, total)
+    hour, short = map(number, split)
+    if total[1] is None:        # only the split was logged
+        written = hour + short
+    return {"fresh": fresh, "written": written, "hour": min(written, hour), "read": read, "out": out}
 
 
 def whole_number(digits):
@@ -136,20 +155,18 @@ def as_dict(value):
     return value if isinstance(value, dict) else {}
 
 
+DATE = re.compile(r"(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(?:[.,](\d+))?\s*(?:[Zz]|([+-]\d\d):?(\d\d)?)?", re.ASCII)
+
+
 def timestamp(text):
-    if not isinstance(text, str):
+    """Seconds since 1970, or None for a damaged date. Older Pythons read fewer forms, so all get the same one."""
+    m = DATE.fullmatch(text) if isinstance(text, str) else None
+    if not m:
         return None
+    day, clock, fraction, hours, minutes = m.groups()
     try:
-        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        try:
-            when = datetime.fromisoformat(text[:19])
-        except ValueError:
-            return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    try:
-        return when.timestamp()
+        return datetime.fromisoformat("%sT%s.%s%s:%s" % (day, clock, (fraction or "")[:6].ljust(6, "0"),
+                                                         hours or "+00", minutes or "00")).timestamp()
     except (ValueError, OverflowError):
         return None
 
@@ -181,6 +198,19 @@ def is_lookup(name, tool_input):
     return name in LOOKUP_TOOLS
 
 
+REMINDERS = re.compile(r"(?:\s*<system-reminder>.*?</system-reminder>)+", re.DOTALL)
+
+
+def typed_text(content):
+    """The words of a prompt, without the notes Claude Code puts in front of them."""
+    if isinstance(content, list):
+        content = [b for b in content if not result_text([b]).lstrip().startswith(NOT_A_PROMPT)
+                   or REMINDERS.match(result_text([b]))]
+    text = result_text(content)
+    reminders = REMINDERS.match(text)
+    return text[reminders.end() if reminders else 0:].strip()
+
+
 def prompt_of(record):
     """(fingerprint or None, sent by a person or script) for a prompt record; None for anything else."""
     kind = as_dict(record.get("origin")).get("kind")
@@ -194,7 +224,7 @@ def prompt_of(record):
         if record.get("isMeta") or record.get("isSidechain") or record.get("isCompactSummary"):
             return None
         content = as_dict(record.get("message")).get("content")
-    text = result_text(content).strip()
+    text = typed_text(content)
     if text.startswith(NOT_A_PROMPT):
         return None
     if not text and not (isinstance(content, list)      # a prompt can be only a picture or a file
@@ -233,6 +263,11 @@ def open_regular(path):
     return os.fdopen(fd, "rb")
 
 
+def coded(path):
+    """A path as Claude Code writes it in its own folder names. It counts an emoji as two letters."""
+    return re.sub(r"[^A-Za-z0-9]", lambda m: "--" if m[0] > "\uffff" else "-", path)
+
+
 def cut_off(line):
     """True when a line is not a whole record, like the last line of a file that was cut short."""
     line = line.strip()
@@ -242,15 +277,18 @@ def cut_off(line):
 def read_log(path, helper, cut, deadline):
     """Counts from one log. Message text is looked at only to measure or fingerprint it."""
     messages = {}               # id -> dict, in the order they were sent
-    prompts, results, tools = [], [], {}
+    prompts, tools = [], {}
+    results, sent = {False: [], True: []}, {False: 0, True: 0}      # main chat and subagent lines apart
     cwds, broken, prompt_no, last_person = [], 0, 0, None
-    steps = collections.defaultdict(list)
+    steps = collections.defaultdict(dict)
     lookups = others = 0
     latest = time.time() + 86400    # a date after tomorrow is a broken date
     with open_regular(path) as handle:
         for count, line in enumerate(lines_of(handle)):
             if (count % 200 == 0 or len(line or b"") > LONG_LINE) and time.time() > deadline:
                 return {"late": True}
+            if count == 0 and line and line.startswith(b"\xef\xbb\xbf"):
+                line = line[3:]         # a mark some editors put at the start of a file
             if line is None or cut_off(line):
                 broken += 1
                 continue
@@ -279,25 +317,26 @@ def read_log(path, helper, cut, deadline):
                 if message.get("model") == "<synthetic>":
                     continue
                 key = message.get("id") or record.get("requestId") or record.get("uuid")
-                if not isinstance(key, str) or not isinstance(message.get("usage"), dict):
+                model, usage = message.get("model"), as_dict(message.get("usage"))
+                counts = token_counts(usage)
+                if not isinstance(key, str) or not isinstance(model, str) or not model.strip() or not counts:
                     broken += 1
                     continue
-                usage = message["usage"]
-                parts = as_dict(usage.get("cache_creation"))
-                written = number(usage.get("cache_creation_input_tokens"))
-                item = messages.setdefault(key, {
-                    "id": key, "when": when, "model": model_key(message.get("model")),
-                    "fresh": 0, "written": 0, "hour": 0, "read": 0, "out": 0,
-                    "fast": usage.get("speed") == "fast", "us": usage.get("inference_geo") == "us",
-                    "helper": helper or bool(record.get("isSidechain")), "stuck": False,
-                    "alone": not helper and last_person is not None and when - last_person > ALONE_HOURS * 3600,
-                    "prompt": prompts[-1][2] if prompts else None})
+                if key not in messages:
+                    side = helper or bool(record.get("isSidechain"))
+                    sent[side] += 1
+                    messages[key] = {
+                        "id": key, "when": when, "model": model_key(model),
+                        "fresh": 0, "written": 0, "hour": 0, "read": 0, "out": 0, "fast": False, "us": False,
+                        "helper": side, "stuck": False,
+                        "alone": not helper and last_person is not None and when - last_person > ALONE_HOURS * 3600,
+                        "prompt": prompts[-1][2] if prompts else None}
+                item = messages[key]
                 # A streamed answer is logged several times. Keep one, with the final (largest) numbers.
-                for name, value in (("fresh", number(usage.get("input_tokens"))), ("written", written),
-                                    ("hour", min(written, number(parts.get("ephemeral_1h_input_tokens")))),
-                                    ("read", number(usage.get("cache_read_input_tokens"))),
-                                    ("out", number(usage.get("output_tokens")))):
+                for name, value in counts.items():
                     item[name] = max(item[name], value)
+                item["fast"] = item["fast"] or usage.get("speed") == "fast"
+                item["us"] = item["us"] or usage.get("inference_geo") == "us"
                 for block in blocks:
                     if block.get("type") == "tool_use" and isinstance(block.get("id"), str) and block["id"] not in tools:
                         name = str(block.get("name"))
@@ -314,11 +353,10 @@ def read_log(path, helper, cut, deadline):
                     if call:
                         text = result_text(block.get("content"))
                         mark = digest(text)
-                        same = steps[(call[0], mark, prompt_no)]
-                        if call[1] not in same:
-                            same.append(call[1])
+                        steps[(call[0], mark, prompt_no)][call[1]] = True
                         if len(text) >= BIG_OUTPUT and when >= cut:
-                            results.append((block["tool_use_id"], mark, len(text) // 4, len(messages), call[2] == "Read"))
+                            side = messages[call[1]]["helper"]
+                            results[side].append((block["tool_use_id"], mark, len(text) // 4, sent[side], call[2] == "Read"))
                         if call[2] == "AskUserQuestion" and not block.get("is_error"):
                             last_person = when      # a person picked an answer
                 if not any(b.get("type") == "tool_result" for b in blocks):
@@ -332,13 +370,16 @@ def read_log(path, helper, cut, deadline):
 
     for same in steps.values():
         if len(same) >= SAME_STEP:
-            for key in same[1:]:
+            for key in list(same)[1:]:
                 messages[key]["stuck"] = True
-    ordered = list(messages.values())
-    price(ordered)
+    ordered, priced = list(messages.values()), []
+    for side in (False, True):
+        stream = [m for m in ordered if m["helper"] == side]
+        price(stream)
+        priced += carry_cost(results[side], stream)
     small = lookups > 0 and others == 0 and sum(m["out"] for m in ordered) <= SMALL_ANSWER
     return {"messages": [m for m in ordered if m["when"] >= cut], "broken": broken, "cwds": cwds,
-            "prompts": prompts, "results": carry_cost(results, ordered), "small": small}
+            "prompts": prompts, "results": priced, "small": small}
 
 
 def price(ordered):
@@ -401,7 +442,7 @@ def carry_cost(results, ordered):
 
 def log_folders():
     custom = os.environ.get("CLAUDE_CONFIG_DIR")
-    homes = custom.split(",") if custom else ["~/.claude", "~/.config/claude"]
+    homes = [h for h in custom.split(",") if h.strip()] if custom else ["~/.claude", "~/.config/claude"]
     if custom and os.path.isdir(os.path.expanduser(custom)):
         homes = [custom]            # one folder with a comma in its name
     found = []
@@ -419,6 +460,17 @@ def is_link(path):
     except OSError:
         return False
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == 0xA0000003
+
+
+def last_date(path, size):
+    """The newest date near the end of a log. A copied or restored file can have a file date that is too old."""
+    try:
+        with open_regular(path) as handle:
+            handle.seek(max(0, size - 65536))
+            dates = re.findall(rb'"timestamp"\s*:\s*"([^"]{1,40})"', handle.read(65536))
+    except OSError:
+        return 0
+    return max([timestamp(d.decode("ascii", "replace")) or 0 for d in dates], default=0)
 
 
 def find_logs(roots, cut):
@@ -443,7 +495,7 @@ def find_logs(roots, cut):
                     skipped["links"] += 1
                 elif not stat.S_ISREG(info.st_mode):
                     skipped["not regular files"] += 1
-                elif info.st_mtime >= cut:
+                elif info.st_mtime >= cut or last_date(path, info.st_size) >= cut:
                     if info.st_size > MAX_FILE:
                         skipped["too big"] += 1
                         continue
@@ -523,7 +575,7 @@ def name_projects(files):
     for file in sorted(files, key=lambda f: (f["helper"], f["mtime"])):
         folder = file["folder"]
         for cwd in file["log"]["cwds"]:
-            exact = re.sub(r"[^A-Za-z0-9]", "-", cwd) == folder[1]
+            exact = coded(cwd) == folder[1]
             if folder not in paths or (exact and not paths[folder][1]):
                 paths[folder] = (cwd, exact)
     home = os.path.expanduser("~")
@@ -533,10 +585,10 @@ def name_projects(files):
         if folder in paths:
             path = re.split(r"[\\/]\.claude[\\/]worktrees[\\/]", paths[folder][0])[0].rstrip("\\/")
         else:
-            coded = re.sub(r"[^A-Za-z0-9]", "-", home)
+            own = coded(home)
             path = folder[1]
-            if (path + "-").lower().startswith(coded.lower() + "-"):
-                rest = path[len(coded):].strip("-")
+            if (path + "-").lower().startswith(own.lower() + "-"):
+                rest = path[len(own):].strip("-")
                 path = "~/" + rest if rest else home
             elif not CODED_HOME.match(path):
                 path = path.strip("-") or home
@@ -618,11 +670,13 @@ def on_a_timer(sent):
 
 
 def analyse(files, cut, share):
-    # A resumed or forked chat copies old messages into a new file. Main chats come first and
-    # older files come first, so every message is counted once, where it was first sent.
-    files.sort(key=lambda f: (f["helper"], f["mtime"], f["path"]))
+    # A resumed or forked chat copies old messages into a new file. Main chats come first, then chats
+    # that began in their own folder, then older files, so every message is counted once, where it was first sent.
+    def moved(file):
+        return any(coded(cwd) != file["folder"][1] for cwd in file["log"]["cwds"][:1])
+    files.sort(key=lambda f: (f["helper"], moved(f), f["mtime"], f["path"]))
     paths, home = name_projects(files)
-    seen, seen_prompts, seen_results = set(), set(), set()
+    seen, seen_prompts, seen_results = {}, set(), set()
     kept, copies, prompt_times = [], 0, collections.defaultdict(list)
     prompts_by, repeats = collections.Counter(), collections.defaultdict(list)
     loads = collections.defaultdict(list)
@@ -631,21 +685,25 @@ def analyse(files, cut, share):
         for m in log["messages"]:
             if m["id"] in seen:
                 copies += 1
+                first = seen[m["id"]]
+                if m["weight"] > first["weight"]:       # the first copy stopped before the answer was done
+                    first.update({k: m[k] for k in ("weight", "size", "old")})
                 continue
-            seen.add(m["id"])
+            seen[m["id"]] = m
             m.update(project=project, file=number_, chat=file["chat"])
             kept.append(m)
         if not file["helper"]:
             for uid, when, mark, person in log["prompts"]:
                 prompt_times[file["chat"]].append(when)
-                if when < cut or (uid and uid in seen_prompts):
+                uid = uid or (when, mark)
+                if when < cut or uid in seen_prompts:
                     continue
                 seen_prompts.add(uid)
                 prompts_by[project] += 1
                 if mark:
                     repeats[(project, mark)].append((when, person))
         for tool_id, mark, tokens, cost, is_read in log["results"]:
-            if tool_id not in seen_results:
+            if cost > 0 and tool_id not in seen_results:       # no cost: not a Claude model
                 seen_results.add(tool_id)
                 loads[(project, mark)].append((cost, tokens, is_read))
 
@@ -701,10 +759,11 @@ def analyse(files, cut, share):
         if m["helper"]:
             runs[m["file"]].append(m)
     jobs = collections.defaultdict(list)
+    prompt_times = {chat: sorted(times) for chat, times in prompt_times.items()}
     for file_no, items in runs.items():
-        if files[file_no]["helper"]:
-            chat = files[file_no]["chat"]
-            job = bisect.bisect_right(sorted(prompt_times[chat]), min(m["when"] for m in items))
+        chat = files[file_no]["chat"]
+        if files[file_no]["helper"] and chat in prompt_times:      # without its main log, no telling which prompt
+            job = bisect.bisect_right(prompt_times[chat], min(m["when"] for m in items))
             jobs[(chat, job)].append(weigh(items))
     big_jobs = [j for j in jobs.values() if len(j) >= MANY_HELPERS]
     fanned, helped = sum(map(sum, big_jobs)), sum(map(weigh, runs.values()))
@@ -743,7 +802,7 @@ def analyse(files, cut, share):
              'For subagents, put "model: haiku" in the subagent\'s file.')
 
     # 5. The same big output loaded again and again.
-    again = {k: v for k, v in loads.items() if len(v) >= SAME_READS}
+    again = {k: v for k, v in loads.items() if len(v) >= SAME_READS and k[0] in names}
     if again:
         extra = {k: sum(c for c, _, _ in v[1:]) for k, v in again.items()}
         worst = max(again, key=lambda k: extra[k])
@@ -925,6 +984,9 @@ def main():
     elif not report["messages"]:
         if report["answer"] == NONE_READ:
             print("\n" + NONE_READ)
+        elif report["unpriced_messages"]:
+            print("\nNo messages from Claude models found on this computer in the last %s." % plural(args.days, "day"))
+            print("Left out: %s from models that are not Claude." % plural(report["unpriced_messages"], "message"))
         else:
             print("\nNo Claude Code messages found on this computer in the last %s." % plural(args.days, "day"))
             print("If you use Claude Code here, try a longer window: --days 30")

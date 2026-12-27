@@ -270,8 +270,8 @@ class BadInput(Base):
                     for when in ("2026-13-99", None, 5, chat_time(self.logs)):
                         handle.write(json.dumps({"type": kind, "timestamp": when, "message": message, "usage": 1}) + "\n")
         bad = self.report()
-        # 4 unreadable lines, 9 messages x 2 kinds x 3 bad dates, and 7 dated answers with no usage or no id
-        self.assertEqual(bad["skipped"], {"broken lines": 4 + 54 + 7})
+        # 4 unreadable lines, 9 messages x 2 kinds x 3 bad dates, and 9 dated answers with no id, model or good usage
+        self.assertEqual(bad["skipped"], {"broken lines": 4 + 54 + 9})
         self.assertEqual(bad["list_price_usd"], good["list_price_usd"])
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs pipes")
@@ -689,6 +689,206 @@ class Regressions(Base):
             report = self.report()
         self.assertEqual((report["messages"], report["skipped"]), (good, {"unreadable": 1}))
         self.assertIn("Something in 1 log was not as expected, so it was left out.", err.getvalue())
+
+    def answer(self, model="claude-opus-5-6", key=None, **usage):
+        record = self.answer_dated(chat_time(self.logs))
+        record["message"].update(id=key or self.logs.uid(), model=model, usage=usage or {"input_tokens": 100_000})
+        return record
+
+    def totals(self, **options):
+        report = self.report(**options)
+        return report["messages"], report["list_price_usd"], report["skipped"]
+
+    def load_same_output(self, project, model, times=4):
+        for i in range(times):
+            chat = self.logs.chat(project, model, hours_ago=9 - i)
+            chat.ask("SECRET-PROMPT read " + "abcdefgh"[i] * 40)
+            chat.say(500, 100, "Read", {"file_path": "/f"}, result="LINE " * 8000)
+            chat.work(3)
+
+    def test_repeated_output_of_another_model_does_not_crash(self):
+        self.load_same_output("local", "some-other-model")
+        done = self.run_tool()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.load_same_output("shop", "claude-opus-5-6", 7)
+        self.assertIn("1 output came back", self.shapes()["same_output_again"]["how"])
+
+    def test_repeated_output_whose_answers_are_too_old_does_not_drop_the_log(self):
+        healthy(self.logs)
+        chat = self.logs.chat("edge", hours_ago=24 * 9)
+        for _ in range(4):
+            chat.say(500, 100, "Read", {"n": 1}, result="LINE " * 8000)
+        for record in chat.records:
+            if record["type"] == "user":
+                record["timestamp"] = chat_time(self.logs)
+        Path(chat.path).write_text("".join(json.dumps(r) + "\n" for r in chat.records))
+        self.assertEqual((self.report()["messages"], self.report()["skipped"]), (192, {}))
+
+    def test_damaged_or_missing_token_numbers_are_broken_lines(self):
+        chat = self.logs.chat("one")
+        good = {"input_tokens": 100_000}
+        self.write(chat, *[self.answer(**good, output_tokens=None) for _ in range(30)])
+        bad = ["400", -5, 1e300, True, [400], {"n": 4}, 99_999_999_999, float("nan"), float("inf")]
+        self.write(chat, *[self.answer(**good, output_tokens=value) for value in bad],
+                   self.answer(output_tokens=None), self.answer(**good, cache_creation={"ephemeral_1h_input_tokens": "9"}))
+        empty = self.answer()
+        empty["message"]["usage"] = {}
+        self.write(chat, empty)
+        self.assertEqual(self.totals(), (30, 12.0, {"broken lines": len(bad) + 3}))
+
+    def test_cache_split_is_used_when_its_total_is_missing(self):
+        split = {"ephemeral_1h_input_tokens": 100_000, "ephemeral_5m_input_tokens": 100_000}
+        self.write(self.logs.chat("one"), *[self.answer(input_tokens=0, cache_creation=split) for _ in range(20)])
+        self.assertEqual(self.totals(), (20, 26.0, {}))
+
+    def test_first_streamed_copy_can_be_incomplete(self):
+        chat = self.logs.chat("one")
+        for i in range(20):
+            for model in (None, {"x": 1}, " ", "claude-opus-5-6"):
+                self.write(chat, self.answer(model, "a%d" % i))
+            for speed, place in ((None, None), ("fast", "us")):
+                self.write(chat, self.answer(key="b%d" % i, input_tokens=100_000, speed=speed, inference_geo=place))
+        report = self.report()
+        self.assertEqual((report["messages"], report["unpriced_messages"], report["list_price_usd"], report["skipped"]),
+                         (40, 0, 20 * 0.4 + 20 * 0.88, {"broken lines": 60}))
+
+    def test_more_spellings_of_model_names(self):
+        for name, key in (("Claude-Opus-5-6", ("opus", 5, 6)), ("claude-5-1-fable", ("fable", 5, 1)),
+                          ("claude-5-mythos", ("mythos", 5, 0))):
+            self.assertEqual(lf.model_key(name), key)
+
+    def test_only_other_models_is_said(self):
+        self.logs.chat("one", "some-other-model").work(30)
+        shown = self.run_tool().stdout
+        self.assertIn("Left out: 30 messages from models that are not Claude.", shown)
+        self.assertNotIn("No Claude Code messages", shown)
+
+    def test_dates_mean_the_same_on_every_python(self):
+        start = lf.timestamp("2026-12-01T10:00:00Z")
+        self.assertEqual(start, 1796119200)
+        for text in ("2026-12-01T20:00:00.000000000+10:00", "2026-12-01T00:00:00.0-10:00", "2026-12-01T00:00:00-1000",
+                     "2026-12-01T00:00:00 -10", "2026-12-01t10:00:00z", "2026-12-01 10:00:00"):
+            self.assertEqual(lf.timestamp(text), start, text)
+        self.assertEqual(lf.timestamp("2026-12-01T10:00:00.123456789Z"), start + 0.123456)
+        for text in ("2026-12-01T10:00:00Zjunk", "2026-12-01T10:00:00+99:99", "2026-12-01T10:00:00+1", "2026-12-01T10:00:00\0",
+                     "2026-12-01T10:00:61Z", "2026-02-30T10:00:00Z", "2026-12-01", "", None):
+            self.assertIsNone(lf.timestamp(text), text)
+
+    def test_prompt_after_a_reminder_is_counted(self):
+        note = "<system-reminder>today is Monday</system-reminder>"
+
+        def prompt(content):
+            return lf.prompt_of({"type": "user", "message": {"content": content}})
+        words = "SECRET-PROMPT please fix the page of my shop today"
+        for content in (note + "\n" + words, [{"text": note}, {"text": words}], [{"text": note + words}],
+                        [{"text": "<system-reminder>cut"}, {"text": words}]):
+            self.assertEqual(prompt(content), prompt(words))
+        self.assertEqual(prompt([{"text": note}, {"type": "image"}]), (None, True))
+        for content in (note, note + note, [{"text": note}, {"text": note}], note + "<task-notification>x", "<system-reminder>cut"):
+            self.assertIsNone(prompt(content))
+        started = time.process_time()
+        prompt("<system-reminder>" * 200_000)
+        prompt(note * 50_000 + "<system-reminder>")
+        self.assertLess(time.process_time() - started, 1)
+
+    def test_copied_prompts_without_an_id_count_once(self):
+        chat = self.logs.chat("one")
+        for letter in "abcdefghijkl":
+            chat.ask("SECRET-PROMPT " + letter * 50)
+        text = "".join(json.dumps({k: v for k, v in r.items() if k != "uuid"}) + "\n" for r in chat.records)
+        for name in (chat.path, str(Path(chat.path).with_name("copy.jsonl"))):
+            Path(name).write_text(text)
+        self.assertEqual(self.report()["prompts"], 12)
+
+    def test_copy_that_stopped_mid_answer_does_not_hide_the_final_numbers(self):
+        chat = self.logs.chat("one")
+        self.write(chat, *[self.answer(key="m%d" % i, output_tokens=100_000) for i in range(20)])
+        stopped = Path(chat.path).with_name("stopped.jsonl")
+        stopped.write_text(Path(chat.path).read_text().replace("100000", "1"))
+        for age in (9000, 1):       # the stopped copy is older, then newer
+            os.utime(stopped, (self.logs.now - age,) * 2)
+            os.utime(chat.path, (self.logs.now - 100,) * 2)
+            self.assertEqual(self.totals(), (20, 40.0, {}))
+
+    def test_forked_chat_stays_with_the_project_it_began_in(self):
+        chat = self.logs.chat("shop")
+        chat.work(20)
+        other = self.logs.chat("other")
+        other.work(1)
+        Path(other.path).write_text(Path(chat.path).read_text() + Path(other.path).read_text())
+        chat.work(5)                # the first chat went on, so its file is the newer one
+        os.utime(other.path, (self.logs.now - 9000,) * 2)
+        rows = self.report()["tables"]["by_project"]
+        self.assertEqual({p["name"]: p["messages"] for p in rows}, {"shop": 25, "other": 1})
+
+    def test_subagents_without_their_main_log_are_not_called_one_job(self):
+        healthy(self.logs)
+        chat = self.logs.chat("notes-app", hours_ago=9)
+        for i in range(5):
+            chat.clock = self.logs.now - (9 - i) * 3600
+            chat.ask("SECRET-PROMPT job " + "abcde"[i] * 40)
+            for _ in range(4):
+                self.logs.chat("notes-app", hours_ago=8.8 - i, parent=chat).work(3)
+        self.assertNotIn("many_helpers", self.shapes())
+        os.remove(chat.path)
+        self.assertNotIn("many_helpers", self.shapes())
+
+    def test_subagent_lines_inside_a_main_log_do_not_change_its_costs(self):
+        found = []
+        for mixed in (False, True):
+            chat = self.logs.chat("mixed-%s" % mixed)
+            for i in range(40):
+                chat.say(5000, 200, "Read" if i < 4 else "Edit", {"n": i}, "LINE " * 7000 if i < 4 else None)
+                if mixed:
+                    self.write(chat, dict(self.answer(input_tokens=2000), isSidechain=True))
+            log = lf.read_log(chat.path, False, 0, time.time() + 9)
+            found.append(([m["old"] for m in log["messages"] if not m["helper"]], [r[2:] for r in log["results"]]))
+        self.assertGreater(sum(found[0][0]), 0)
+        self.assertEqual(found[0], found[1])
+
+    def test_same_step_very_many_times_is_quick(self):
+        chat = self.logs.chat("one")
+        lines, when = [], chat_time(self.logs)
+        for i in range(30_000):
+            call = {"type": "tool_use", "id": "t%d" % i, "name": "Bash", "input": {}}
+            answer = self.answer()
+            answer["message"]["content"] = [call]
+            lines += [answer, {"type": "user", "timestamp": when, "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "t%d" % i, "content": "x"}]}}]
+        self.write(chat, *lines)
+        started = time.process_time()
+        log = lf.read_log(chat.path, False, 0, time.time() + 60)
+        self.assertLess(time.process_time() - started, 3)
+        self.assertEqual(sum(m["stuck"] for m in log["messages"]), 29_999)
+
+    def test_mark_at_the_start_of_a_file(self):
+        chat = self.logs.chat("one")
+        chat.work(3)
+        Path(chat.path).write_bytes(b"\xef\xbb\xbf" + Path(chat.path).read_bytes())
+        self.assertEqual((self.report()["messages"], self.report()["skipped"]), (3, {}))
+
+    def test_folder_with_an_emoji_keeps_its_name(self):
+        files = [{"folder": ("r", "-work---app"), "helper": False, "mtime": 0,
+                  "log": {"cwds": ["/work/\U0001F600app/sub", "/work/\U0001F600app"]}}]
+        self.assertEqual(list(lf.name_projects(files)[0].values()), ["/work/\U0001F600app"])
+
+    def test_empty_part_in_the_config_folder_list(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.home)         # this folder has its own "projects"
+        (self.home / "real" / "projects").mkdir(parents=True)
+        for value in ("%s,", ",%s", "%s, "):
+            with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=value % (self.home / "real")):
+                self.assertEqual(lf.log_folders(), [os.path.realpath(self.home / "real" / "projects")])
+
+    def test_wrong_file_date_does_not_hide_a_log(self):
+        self.logs.chat("new").work(5)
+        self.logs.chat("old", hours_ago=24 * 20).work(5)
+        for path in Path(self.logs.projects).rglob("*.jsonl"):
+            os.utime(path, (0, 0))
+        files, _ = lf.find_logs([self.logs.projects], self.logs.now - 7 * 86400)
+        self.assertEqual([f["folder"][1] for f in files], ["-work-new"])
+        self.assertEqual(self.report()["messages"], 5)
 
 
 if __name__ == "__main__":
